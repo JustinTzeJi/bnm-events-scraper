@@ -39,20 +39,24 @@ export default {
 			console.log(`[LOG] Scraping year: ${year}`);
 
 			try {
-				const apiResponse = await this.fetchYearHTML(year, env);
-				const htmlString = apiResponse.result;
+				const yearEvents = [];
+				let totalPages = 1;
+				for (let page = 1; page <= totalPages; page++) {
+					if (page > 1) await delay(3500);
+					const apiResponse = await this.fetchYearHTML(year, page, env);
+					const htmlString = apiResponse.result;
+					if (!htmlString) break;
+					if (page === 1) totalPages = this.extractPageCount(htmlString);
+					yearEvents.push(...this.extractEvents(htmlString, year));
+				}
 
-				if (htmlString) {
-					const yearEvents = this.extractEvents(htmlString, year);
-
-					if (yearEvents.length > 0) {
-						// Remove old version of this year before adding new
-						allEvents = allEvents.filter((e) => e.year !== year);
-						allEvents.push(...yearEvents);
-						console.log(`[LOG] Added ${yearEvents.length} events for ${year}`);
-					} else {
-						console.warn(`[WARN] No valid events found for ${year}. Skipping update for this year.`);
-					}
+				if (yearEvents.length > 0) {
+					// Remove old version of this year before adding new
+					allEvents = allEvents.filter((e) => e.year !== year);
+					allEvents.push(...yearEvents);
+					console.log(`[LOG] Added ${yearEvents.length} events for ${year} (${totalPages} page(s))`);
+				} else {
+					console.warn(`[WARN] No valid events found for ${year}. Skipping update for this year.`);
 				}
 			} catch (err) {
 				console.error(`[ERROR] Year ${year} failed: ${err.message}`);
@@ -85,8 +89,8 @@ export default {
 		}
 	},
 
-	async fetchYearHTML(year, env) {
-		const targetUrl = `https://www.bnm.gov.my/web/guest/upcoming-events/-/tag/events-${year}`;
+	async fetchYearHTML(year, page, env) {
+		const targetUrl = `https://www.bnm.gov.my/events/calendar-of-events/?year=${year}&pageNumber=${page}`;
 		let retries = 3;
 		while (retries > 0) {
 			const response = await fetch(`https://api.cloudflare.com/client/v4/accounts/${env.CF_ACCOUNT_ID}/browser-rendering/content`, {
@@ -116,32 +120,39 @@ export default {
 		}
 	},
 
+	extractPageCount(html) {
+		const $ = cheerio.load(html);
+		let max = 1;
+		$('nav [data-type="page"], nav a[href*="pageNumber="]').each((_, el) => {
+			const v = parseInt($(el).attr('value') || ($(el).attr('href') || '').match(/pageNumber=(\d+)/)?.[1], 10);
+			if (v > max) max = v;
+		});
+		return Math.min(max, 20);
+	},
+
 	extractEvents(html, intendedYear) {
 		const $ = cheerio.load(html);
 		const events = [];
+		const clean = (s) => s.replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
 
-		// Target rows in any table
-		$('table tr').each((_, el) => {
+		// The page renders the same table twice (desktop + mobile); only use the first one
+		$('table').first().find('tbody tr').each((_, el) => {
 			const cols = $(el).find('td');
 			if (cols.length < 2) return;
 
-			// Extract text, handling <p> tags and non-breaking spaces
-			const rawDate = $(cols[0])
-				.text()
-				.replace(/\u00a0/g, ' ')
-				.replace(/\s+/g, ' ')
-				.trim();
+			// Date cell also holds a mobile-only category badge; take the first span only
+			const dateCell = $(cols[0]);
+			const rawDate = clean(dateCell.find('span').first().text() || dateCell.text());
 			const dates = this.parseDates(rawDate);
 
 			// Validation: Skip if date invalid OR if BNM redirected us to a different year's page
 			if (!dates || dates.start.getUTCFullYear() !== intendedYear) return;
 
 			const titleCell = $(cols[1]);
-			const badge = titleCell.find('.badge').text().trim();
+			const title = clean(titleCell.text());
+			if (!title) return;
 
-			const titleClone = titleCell.clone();
-			titleClone.find('.badge').remove();
-			const title = titleClone.text().trim().replace(/\s+/g, ' ');
+			const badge = clean(cols.length > 2 ? $(cols[2]).text() : dateCell.find('span').eq(1).text());
 
 			const link = titleCell.find('a').attr('href');
 			const contentUrl = link ? (link.startsWith('http') ? link : `https://www.bnm.gov.my${link}`) : null;
@@ -180,7 +191,7 @@ export default {
 		};
 
 		// Range: "17-18 Feb 2026" or "17–18 Feb 2026" (handling different dash types)
-		const range = cleaned.match(/^(\d+)[-–](\d+)\s+([A-Za-z]+)\s+(\d{4})$/);
+		const range = cleaned.match(/^(\d+)\s*[-–]\s*(\d+)\s+([A-Za-z]+)\s+(\d{4})$/);
 		if (range) {
 			const m = months[range[3].toLowerCase().substring(0, 3)];
 			const y = parseInt(range[4]);
@@ -188,6 +199,19 @@ export default {
 			return {
 				start: new Date(Date.UTC(y, m, parseInt(range[1]))),
 				end: new Date(Date.UTC(y, m, parseInt(range[2]))),
+			};
+		}
+
+		// Cross-month range: "30 Jan - 2 Feb 2026"
+		const xrange = cleaned.match(/^(\d+)\s+([A-Za-z]+)\s*[-–]\s*(\d+)\s+([A-Za-z]+)\s+(\d{4})$/);
+		if (xrange) {
+			const m1 = months[xrange[2].toLowerCase().substring(0, 3)];
+			const m2 = months[xrange[4].toLowerCase().substring(0, 3)];
+			const y = parseInt(xrange[5]);
+			if (m1 === undefined || m2 === undefined) return null;
+			return {
+				start: new Date(Date.UTC(m1 > m2 ? y - 1 : y, m1, parseInt(xrange[1]))),
+				end: new Date(Date.UTC(y, m2, parseInt(xrange[3]))),
 			};
 		}
 
