@@ -9,18 +9,9 @@ export default {
 		ctx.waitUntil(this.updateData([currentYear, currentYear + 1], env));
 	},
 
-	async fetch(request, env, ctx) {
-		const url = new URL(request.url);
-		if (url.pathname === '/init') {
-			const startYear = parseInt(url.searchParams.get('start') || '2011', 10);
-			const endYear = parseInt(url.searchParams.get('end') || '2026', 10);
-			const years = [];
-			for (let y = startYear; y <= endYear; y++) years.push(y);
-
-			await this.updateData(years, env);
-			return new Response(`Update initiated. Check R2 in a few minutes.`, { status: 200 });
-		}
-		return new Response('Use /init?start=2011&end=2026', { status: 404 });
+	// Only the daily schedule updates the data. Nothing can be started from the web.
+	async fetch() {
+		return new Response('Not found', { status: 404 });
 	},
 
 	async updateData(yearsToUpdate, env) {
